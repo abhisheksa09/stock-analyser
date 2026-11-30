@@ -1507,6 +1507,11 @@ th[data-tip]{cursor:default;}
                    background:#27500A;color:#fff;cursor:pointer;font-weight:600;">
             &#9654; Run Scan
           </button>
+          <button onclick="exportLtPicksXlsx(this)" title="Download the picks shown (current market / segment / scan date) as an Excel file"
+            style="font-size:12px;padding:5px 14px;border:1px solid #85B7EB;border-radius:6px;
+                   background:#E6F1FB;color:#185FA5;cursor:pointer;font-weight:600;">
+            &#8595; Export Excel
+          </button>
         </div>
       </div>
       <!-- Summary pills -->
@@ -4290,6 +4295,67 @@ function _fmt(v){
   return n >= 1000 ? n.toLocaleString(_ltMkt() === 'US' ? 'en-US' : 'en-IN', {maximumFractionDigits:0}) : n.toFixed(2);
 }
 function _esc(s){ return (s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+
+// Exports the long-term picks currently shown (market / segment / scan date) to .xlsx,
+// in the same segment + score order as the tables. Uses loadXlsxLib() from the backtest export.
+async function exportLtPicksXlsx(btn){
+  var picks = (_ltCache && _ltCache.picks) || [];
+  if(!picks.length){ alert('No long-term picks to export.'); return; }
+
+  var label = btn ? btn.innerHTML : '';
+  if(btn){ btn.disabled = true; btn.textContent = 'Exporting…'; }
+  try {
+    var XLSX = await loadXlsxLib();
+    var isUS = _ltMkt() === 'US', B = isUS ? 'S&P 500' : 'Nifty';
+    var segName  = {large:'Large Cap', mid:'Mid Cap', small:'Small Cap', us:'US Top 50'};
+    var segOrder = {large:0, mid:1, small:2, us:3};
+    function num(v){ var n = parseFloat(v); return isNaN(n) ? null : n; }
+    function r1(v){ var n = num(v); return n == null ? null : Math.round(n * 10) / 10; }
+
+    var rows = picks.slice().sort(function(a, b){
+      return ((segOrder[a.segment] || 0) - (segOrder[b.segment] || 0)) || (b.score - a.score);
+    });
+    var header = ['Scan date', 'Segment', 'Stock', 'Sector', 'Signal', 'Score', 'Currency', 'CMP',
+                  'Target low', 'Target high', 'Upside low %', 'Upside high %',
+                  'Since pick %', B + ' same days %', 'Latest close', 'As of', 'Target hit',
+                  'P/E', 'EPS growth %', 'ROE %', 'D/E'];
+    if(!isUS) header.push('Promoter %');
+    header.push('Above 200 DMA', 'Results within 7 days', 'Consistent dividend', 'Results due');
+
+    var data = [header];
+    rows.forEach(function(p){
+      var perf = p.perf || {};
+      var row = [p.scan_date || '', segName[p.segment] || p.segment || '', p.symbol || '', p.sector || '',
+                 p.signal === 'STRONG_BUY' ? 'Strong Buy' : (p.signal || ''), r1(p.score), isUS ? 'USD' : 'INR',
+                 num(p.cmp), num(p.target_low), num(p.target_high), r1(p.upside_low), r1(p.upside_high),
+                 r1(perf.ret), r1(perf.nifty), num(perf.price), perf.as_of || '', perf.hit_target ? 'Yes' : '',
+                 r1(p.pe), r1(p.eps_growth), r1(p.roe), num(p.debt_equity)];
+      if(!isUS) row.push(r1(p.promoter_pct));
+      row.push(p.above_200dma === true ? 'Yes' : (p.above_200dma === false ? 'No' : ''),
+               p.event_risk ? 'Yes' : '', p.dividend_consistent ? 'Yes' : '', p.results_due || '');
+      data.push(row);
+    });
+
+    var ws = XLSX.utils.aoa_to_sheet(data);
+    ws['!cols'] = header.map(function(h, i){
+      var w = h.length;
+      for(var r = 1; r < data.length; r++){ var v = data[r][i]; if(v != null) w = Math.max(w, String(v).length); }
+      return { wch: Math.min(w + 2, 30) };
+    });
+    ws['!autofilter'] = { ref: XLSX.utils.encode_range({ s:{r:0, c:0}, e:{r:data.length - 1, c:header.length - 1} }) };
+
+    var wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, 'Long-term picks');
+
+    var seg  = isUS ? '' : (document.getElementById('ltSegmentFilter').value || '');
+    var date = document.getElementById('ltDateFilter').value || (_ltCache.scan_dates && _ltCache.scan_dates[0]) || '';
+    XLSX.writeFile(wb, 'long-term-picks_' + (isUS ? 'US' : 'IN') + (seg ? '_' + seg : '') + (date ? '_' + date : '') + '.xlsx');
+  } catch(e) {
+    alert('Export failed: ' + e.message);
+  } finally {
+    if(btn){ btn.disabled = false; btn.innerHTML = label; }
+  }
+}
 
 // ── Manual scan trigger ───────────────────────────────────────────────────────
 // A full scan walks ~300 stocks and takes 30–60 min, so the POST returns
