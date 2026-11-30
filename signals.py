@@ -1018,6 +1018,7 @@ def is_ready(s, ist_mins, market="NSE"):
       align      — composite and the stock's own day move must both favour the trade
       followthru — price has run >= MIN_FOLLOW_THROUGH_PCT (US: US_MIN_FOLLOW_THROUGH_PCT)
                    of the risk past the entry
+      room       — price has not already reached the target
     """
     vp = round(s["tVpm"] / (s["aVpm"] or 1) * 100)
 
@@ -1041,6 +1042,10 @@ def is_ready(s, ist_mins, market="NSE"):
     follow_pct    = round(run / risk * 100, 1) if risk else 0.0
     follow_min    = US_MIN_FOLLOW_THROUGH_PCT if market == "US" else MIN_FOLLOW_THROUGH_PCT
     followthru_ok = not is_actual or follow_pct >= follow_min
+    # Price must not already be at/past the target. Settlement fills at the alert price, so
+    # such a trade is "won" instantly with ~0 P&L (ITC 16 Nov, SBIN 17 Nov 2026) — no real
+    # trade, and it inflates the win rate.
+    room_ok    = not is_actual or (s["tg"] - s["ltp"]) * side > 0
     orb_ok     = (
         (s["sig"] == "BUY"  and s["bo"]) or
         (s["sig"] == "SELL" and s["bd"]) or
@@ -1062,6 +1067,7 @@ def is_ready(s, ist_mins, market="NSE"):
         "orb":        orb_ok,
         "align":      align_ok,
         "followthru": followthru_ok,
+        "room":       room_ok,
         "follow_pct": follow_pct,
         "follow_min": follow_min,
         "prime_label": f"{US_PRIME_START_MINS // 60}:{US_PRIME_START_MINS % 60:02d}-11:00 ET" if market == "US" else "9:45-11:00",
@@ -1085,16 +1091,17 @@ def is_ready(s, ist_mins, market="NSE"):
         not orb_ok,
         not align_ok,
         not followthru_ok,
+        not room_ok,
     ])
     warnings = sum([not time_prime and time_ok, conf_warn])
 
     if not is_actual:
         return "watch", 0
     if hard_fails > 0:
-        return "red", 8 - hard_fails
+        return "red", 9 - hard_fails
     if warnings > 0:
-        return "amber", 8
-    return "green", 8
+        return "amber", 9
+    return "green", 9
 
 
 def failing_gates(s):
@@ -1123,6 +1130,8 @@ def failing_gates(s):
         fails.append("market/day-move-against-trade")
     if not g.get("followthru", True):
         fails.append(f"follow-through({g.get('follow_pct', '?')}%<{g.get('follow_min', MIN_FOLLOW_THROUGH_PCT):.0f}%)")
+    if not g.get("room", True):
+        fails.append("price-already-past-target")
     if not g.get("conf_green") and not g.get("conf_amber"):
         fails.append(f"conf({s.get('conf', '?')}%<{READY_AMBER_MIN}%)")
     elif not g.get("conf_green"):
