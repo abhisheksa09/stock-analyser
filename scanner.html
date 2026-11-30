@@ -1052,6 +1052,7 @@ th[data-tip]{cursor:default;}
         <span class="fchip"    id="mktBt_NSE" onclick="setMktFilter('backtest','NSE')">NSE</span>
         <span class="fchip"    id="mktBt_US"  onclick="setMktFilter('backtest','US')">US</span>
         <button class="btn" onclick="loadPaperTrades()" style="font-size:12px;padding:6px 14px;">&#8635; Refresh</button>
+        <button class="btn" onclick="exportPaperTradesXlsx(this)" title="Download the trades shown (current filters) as an Excel file" style="font-size:12px;padding:6px 14px;background:#E6F1FB;color:#185FA5;border-color:#85B7EB;">&#8595; Export Excel</button>
       </div>
     </div>
 
@@ -3493,21 +3494,99 @@ function bestPickIds(trades) {
   return ids;
 }
 
-function renderBtTable() {
-  var tb      = document.getElementById('btBody');
-  var emptyEl = document.getElementById('btEmpty');
-  if(!tb) return;
-
+// Loaded trades narrowed by the client-side filters (outcome, ★ picks only, market).
+// Shared by the table and the Excel export so the two always show the same rows.
+function btFilteredRows(pickIds) {
   var ocFilter  = (document.getElementById('btOcFilter') || {}).value || '';
   var picksOnly = !!(document.getElementById('btPicksOnly') || {}).checked;
   var mktFilter = (_mktFilterBacktest || 'all').toUpperCase();
-  var pickIds   = bestPickIds(_btTrades);
-  var rows = _btTrades.filter(function(t) {
+  return _btTrades.filter(function(t) {
     if(picksOnly && !pickIds.has(t.id)) return false;
     if(ocFilter && t.outcome !== ocFilter) return false;
     if(mktFilter !== 'ALL' && (t.market||'NSE').toUpperCase() !== mktFilter) return false;
     return true;
   });
+}
+
+// SheetJS is only needed for the export, so it is fetched on first click, not on page load.
+var _xlsxLoading = null;
+function loadXlsxLib() {
+  if (window.XLSX) return Promise.resolve(window.XLSX);
+  if (_xlsxLoading) return _xlsxLoading;
+  _xlsxLoading = new Promise(function(resolve, reject) {
+    var s = document.createElement('script');
+    s.src = 'https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js';
+    s.onload  = function() { window.XLSX ? resolve(window.XLSX) : reject(new Error('XLSX not available')); };
+    s.onerror = function() { _xlsxLoading = null; reject(new Error('Could not load the Excel library')); };
+    document.head.appendChild(s);
+  });
+  return _xlsxLoading;
+}
+
+// Exports the paper trades currently shown (same date / signal / market / outcome /
+// picks filters as the table, all date groups regardless of collapse) to an .xlsx file.
+async function exportPaperTradesXlsx(btn) {
+  var pickIds = bestPickIds(_btTrades);
+  var rows    = btFilteredRows(pickIds);
+  if (!rows.length) { alert('No paper trades to export for the current filters.'); return; }
+
+  var label = btn ? btn.innerHTML : '';
+  if (btn) { btn.disabled = true; btn.textContent = 'Exporting…'; }
+  try {
+    var XLSX = await loadXlsxLib();
+    var ocLabels = { won: 'Won', lost: 'Lost', partial_win: 'Partial win', partial_loss: 'Partial loss', open: 'Open' };
+    function num(v) { var n = parseFloat(v); return isNaN(n) ? null : n; }
+
+    var header = ['Date', 'Time', 'TZ', 'Market', 'Stock', 'Sector', 'Signal', 'Conf %', '★ Pick',
+                  'Currency', 'Entry', 'Target', 'Stop Loss', 'R:R', 'Exit price', 'Day low', 'Day high',
+                  'Qty', 'P&L pts', 'P&L %', 'P&L value', 'Outcome', 'Target hit', 'SL hit'];
+    var data = [header];
+    rows.forEach(function(t) {
+      var isUS  = t.market === 'US';
+      var entry = num(t.entry);
+      var qty   = entry > 0 ? Math.floor(btCapital(t.market) / entry) : 0;
+      var pts   = num(t.pnl_pts);
+      data.push([
+        t.trade_date || '', t.signal_time || '', isUS ? 'ET' : 'IST', t.market || 'NSE',
+        t.sym || '', t.sec || '', t.sig || '', num(t.conf), pickIds.has(t.id) ? 'Yes' : '',
+        isUS ? 'USD' : 'INR', entry, num(t.target), num(t.stop_loss), num(t.rr),
+        num(t.close_price), num(t.day_low), num(t.day_high),
+        qty || null, pts, num(t.pnl_pct), (pts != null && qty > 0) ? Math.round(pts * qty) : null,
+        ocLabels[t.outcome] || t.outcome || '', t.target_hit ? 'Yes' : '', t.sl_hit ? 'Yes' : ''
+      ]);
+    });
+
+    var ws = XLSX.utils.aoa_to_sheet(data);
+    ws['!cols'] = header.map(function(h, i) {
+      var w = h.length;
+      for (var r = 1; r < data.length; r++) { var v = data[r][i]; if (v != null) w = Math.max(w, String(v).length); }
+      return { wch: Math.min(w + 2, 30) };
+    });
+    ws['!autofilter'] = { ref: XLSX.utils.encode_range({ s: { r: 0, c: 0 }, e: { r: data.length - 1, c: header.length - 1 } }) };
+    ws['!freeze'] = { xSplit: 0, ySplit: 1 };
+
+    var wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, 'Paper trades');
+
+    var from = (document.getElementById('btFrom') || {}).value || '';
+    var to   = (document.getElementById('btTo')   || {}).value || '';
+    var mkt  = (_mktFilterBacktest && _mktFilterBacktest !== 'all') ? '_' + _mktFilterBacktest : '';
+    var name = 'paper-trades' + mkt + (from ? '_' + from : '') + (from || to ? '_to_' + (to || _isoDate(new Date())) : '') + '.xlsx';
+    XLSX.writeFile(wb, name);
+  } catch(e) {
+    alert('Export failed: ' + e.message);
+  } finally {
+    if (btn) { btn.disabled = false; btn.innerHTML = label; }
+  }
+}
+
+function renderBtTable() {
+  var tb      = document.getElementById('btBody');
+  var emptyEl = document.getElementById('btEmpty');
+  if(!tb) return;
+
+  var pickIds   = bestPickIds(_btTrades);
+  var rows      = btFilteredRows(pickIds);
 
   if(!rows.length) {
     tb.innerHTML = '<tr><td colspan="14" style="text-align:center;padding:2rem;color:#aaa;">No trades found.</td></tr>';
